@@ -1,0 +1,115 @@
+name: QA
+
+networks:
+  qa_net:
+    name: qa_net
+
+volumes:
+  db:
+  redis:
+
+services:
+  db:
+    image: postgres:${POSTGRES_TAG:-18}
+    container_name: db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+    volumes:
+      - db:/var/lib/postgresql/18/main
+    labels:
+      - "traefik.enable=false"
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -p ${POSTGRES_PORT:-5432} -U ${POSTGRES_USER} -d ${POSTGRES_DB} || exit 1",
+        ]
+      start_period: 10s
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [qa_net]
+
+  redis:
+    image: redis/redis-stack:${REDIS_TAG:-7.4.0-v8}
+    container_name: redis
+    environment:
+      REDIS_ARGS: >-
+        --requirepass ${REDIS_PASSWORD} --user ${REDIS_USER} on >${REDIS_PASSWORD} ~* allcommands
+        --user default off
+        --save ""
+        --appendonly no
+    volumes:
+      - redis:/data
+    labels:
+      - "traefik.enable=false"
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli -u redis://${REDIS_USER}:${REDIS_PASSWORD}@127.0.0.1:6379 ping | grep -q PONG || exit 1",
+        ]
+      start_period: 10s
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "8001:8001"
+      - "6379:6379"
+    networks: [qa_net]
+
+  app:
+    build:
+      context: ../
+      dockerfile: deployment/Dockerfile
+    container_name: app
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    labels:
+      - "traefik.enable=true"
+      # ---------- Router ----------
+      - "traefik.http.routers.app.rule=PathPrefix(`/v1`)"
+      - "traefik.http.routers.app.entrypoints=web"
+      # ---------- Service ----------
+      - "traefik.http.services.app.loadbalancer.server.port=8000"
+
+    restart: unless-stopped
+    networks: [qa_net]
+
+  traefik:
+    image: traefik:${TRAEFIK_TAG:-v3.3}
+    container_name: traefik
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - "--api.dashboard=true"
+      - "--api.insecure=true"
+      - "--providers.docker=true"
+      - "--providers.docker.network=qa_net"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web-secure.address=:443"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [qa_net]
